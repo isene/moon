@@ -25,10 +25,20 @@ Part of the [Fe₂O₃ suite](https://isene.github.io/fe2o3/). Built on
 | `t` | back to today |
 | `Tab` / `m` | the map, and back |
 | `Esc` | back to the Moon |
-| `/` | find a feature and open the map on it |
+| `/` | find a feature and open the map on it, or a date like `2026-12-25` and show the Moon that day |
 | `f` | naked eye, telescope, star diagonal |
 | `Ctrl+A` | a Claude session about the Moon on screen (`claude` on the PATH); `/exit` comes back |
 | `q` | quit |
+
+`moon --find tycho` starts on what `/` would find: the map on a feature,
+or with `moon --find 2026-12-25` the Moon on that day. If nothing
+matches, moon opens as usual.
+
+`moon --png FILE [--find TEXT] [--size 120x50]` writes the picture of
+that view to a PNG file and exits, with no terminal needed. The size is
+in character cells of 10 by 20 pixels, so `--size 160x45` gives
+1600 by 900. The names on the map are text in a terminal and are left
+out of the file.
 
 ## The map
 
@@ -117,6 +127,9 @@ Heights for the map shading: NASA/GSFC, Lunar Orbiter Laser Altimeter
 Feature names: the IAU / USGS
 [Gazetteer of Planetary Nomenclature](https://planetarynames.wr.usgs.gov/),
 near side only, without the lettered satellite craters. Public domain.
+
+The Apollo landing sites, which `/` finds as `Apollo 11` to `Apollo 17`:
+NASA. Public domain.
 
 ## License
 

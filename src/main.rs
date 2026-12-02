@@ -38,8 +38,9 @@ const PAST: i64 = 3;
 const MAP_BIG: &[u8] = include_bytes!("../img/moon-2048.z");
 const BIG_N: usize = 2048;
 /// Named near-side features from the IAU Gazetteer of Planetary
-/// Nomenclature, biggest first: name, kind (p plain, c crater, o other),
-/// latitude, longitude (east positive), size in km.
+/// Nomenclature, biggest first, and the Apollo landing sites at the end:
+/// name, kind (p plain, c crater, o other, l landing site), latitude,
+/// longitude (east positive), size in km.
 const FEATURES: &str = include_str!("../img/features.tsv");
 const MOON_KM: f32 = 3474.8;
 /// At 16× a map pixel is about one and a half sub-pixels; past that it
@@ -130,10 +131,11 @@ fn main() {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("moon — The Moon as it looks tonight (Fe2O3 suite)");
         println!();
-        println!("Usage: moon");
+        println!("Usage: moon [--find TEXT]   (open on a feature or a date, as / does)");
+        println!("       moon --png FILE [--find TEXT] [--size 120x50]");
         println!();
         println!("Keys: ← → / h l  day back / forward    t  today    TAB / m  Moon or map    q  quit");
-        println!("      /  find a feature    f  naked eye / telescope / star diagonal    Ctrl+A  ask Claude");
+        println!("      /  find a feature or a date    f  naked eye / telescope / star diagonal    Ctrl+A  ask Claude");
         println!("Map:  + -  zoom    arrows / h j k l  pan    0  reset    ESC  back to the Moon");
         return;
     }
@@ -141,13 +143,20 @@ fn main() {
         println!("moon {}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    if let Some(i) = args.iter().position(|a| a == "--png") {
+        std::process::exit(png(&args, args.get(i + 1)));
+    }
 
+    let mut st = State::default();
+    let first = args.iter().position(|a| a == "--find").and_then(|i| args.get(i + 1)).and_then(|q| {
+        let (cols, rows) = Crust::terminal_size();
+        seek(&mut st, q, cols as usize, rows as usize)
+    });
     Crust::init();
     Crust::set_app_identity("Moon");
     Crust::clear_screen();
-    let mut st = State::default();
     let mut images: Option<glow::Display> = None;
-    render(&st, None, &mut images);
+    render(&st, first.as_deref(), &mut images);
     loop {
         let Some(key) = Input::getchr(None) else { continue };
         let mut note = None;
@@ -259,23 +268,46 @@ fn claude_context(st: &State) -> String {
     ctx
 }
 
-/// `/` asks for a feature, then opens the map on it, zoomed so it fills
-/// about a third of the height. Returns what to say when nothing matches.
+/// `/` asks for a feature or a date and goes there. Returns what to say
+/// when nothing matches.
 fn search(st: &mut State) -> Option<String> {
     let (cols, rows) = Crust::terminal_size();
     let mut bar = Pane::new(1, rows, cols, 1, 255, 236);
     bar.wrap = false;
     bar.scroll = false;
-    let query = bar.ask_or_cancel(" Find: ", "")?;
-    if query.trim().is_empty() { return None; }
+    let query = bar.ask_or_cancel(" Find a feature, or a date like 2026-12-25: ", "")?;
+    seek(st, &query, cols as usize, rows as usize)
+}
+
+/// Go where a search points in a `cols` × `rows` window: a date opens
+/// the Moon on that day; a feature opens the map on it, zoomed so it
+/// fills about a third of the height. Returns what to say when nothing
+/// matches.
+fn seek(st: &mut State, query: &str, cols: usize, rows: usize) -> Option<String> {
+    let q = query.trim();
+    if q.is_empty() { return None; }
+    if let Some(day) = parse_date(q) {
+        st.offset = day - now_local().0;
+        st.screen = Screen::Moon;
+        return None;
+    }
     let names = features();
-    let Some(i) = find(names, &query) else {
-        return Some(format!("No feature named {}", query.trim()));
+    let Some(i) = find(names, q) else {
+        return Some(format!("No feature named {q}"));
     };
-    aim(&mut st.view, &names[i], cols as usize, rows as usize);
+    aim(&mut st.view, &names[i], cols, rows);
     st.hit = Some(i);
     st.screen = Screen::Map;
     None
+}
+
+/// A date written 2026-12-25, as days since 1970-01-01.
+fn parse_date(s: &str) -> Option<i64> {
+    let mut p = s.splitn(3, '-').map(|x| x.parse::<u32>().ok());
+    let (y, m, d) = (p.next()??, p.next()??, p.next()??);
+    let day = days_from_civil(y as i32, m, d);
+    // 2026-02-30 comes back as another day, so it is no date.
+    (civil_from_days(day) == (y as i32, m, d)).then_some(day)
 }
 
 /// The feature a search means: an exact name first, then a name that
@@ -354,14 +386,16 @@ fn map_footer(st: &State) -> String {
     let kind = match f.kind {
         b'c' => "crater",
         b'p' => "plain",
+        b'l' => "landing site",
         _ => "feature",
     };
+    // A landing site is a point, with no size to give.
+    let size = if f.km > 0.0 { format!(", {:.0} km", f.km) } else { String::new() };
     let side = if f.lon < 0.0 { "W" } else { "E" };
     let updown = if f.lat < 0.0 { "S" } else { "N" };
     format!(
-        "{}   {kind}, {:.0} km   {:.1}°{updown} {:.1}°{side}",
+        "{}   {kind}{size}   {:.1}°{updown} {:.1}°{side}",
         style::bold(&f.name),
-        f.km,
         f.lat.abs(),
         f.lon.abs()
     )
@@ -825,6 +859,46 @@ fn features() -> &'static Vec<Feature> {
     })
 }
 
+// ── A picture to a file, for a lesson card or a look without a terminal ─
+
+/// `moon --png FILE [--find TEXT] [--size 120x50]`: the picture the
+/// terminal would show in a view of that many cells, the Moon or the
+/// map as `--find` leaves it, at ten by twenty pixels a cell.
+fn png(args: &[String], out: Option<&String>) -> i32 {
+    let Some(out) = out else { eprintln!("--png needs a file name"); return 2 };
+    let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
+    let (cols, rows) = flag("--size").and_then(|s| {
+        let (a, b) = s.split_once('x')?;
+        Some((a.parse().ok()?, b.parse().ok()?))
+    }).filter(|&(c, r)| c > 0 && r > 0).unwrap_or((120usize, 50usize));
+    let mut st = State::default();
+    if let Some(q) = flag("--find") {
+        if let Some(e) = seek(&mut st, q, cols, rows) { eprintln!("{e}"); return 2; }
+    }
+    let cell = Some((10, 20));
+    let mut c = match st.screen {
+        Screen::Moon => {
+            let (today, hours) = now_local();
+            let day = today + st.offset;
+            let f = phase_at(day, hours);
+            let (y, m, d) = civil_from_days(day);
+            eprintln!("The Moon on {y}-{m:02}-{d:02}: {}, {}% lit", phase_name(f), (lit_fraction(f) * 100.0).round());
+            disk_canvas(f, cols, rows, cell, st.flip)
+        }
+        Screen::Map => {
+            eprintln!("The map: {}", crust::strip_ansi(&map_footer(&st)));
+            map_canvas(cols, rows, st.view, st.flip, features(), st.hit, cell).1
+        }
+    };
+    // The names are text in a terminal, over holes in the picture. A
+    // file has no text, so the picture stays whole under them.
+    for a in c.rgba.iter_mut().skip(3).step_by(4) { *a = 255; }
+    match std::fs::write(out, c.png()) {
+        Ok(()) => 0,
+        Err(e) => { eprintln!("{out}: {e}"); 1 }
+    }
+}
+
 // ── Phase ──────────────────────────────────────────────────────────────
 
 /// Where in the cycle the Moon is at `hours` on `day`: 0 new, 0.5 full.
@@ -1002,6 +1076,22 @@ mod tests {
         assert!(holes > 0 && holes % 200 == 0, "{holes} transparent pixels, whole cells of 200");
         let mid = &c.rgba[(400 * c.w + 600) * 4..][..4];
         assert!(mid[3] == 255 && mid[0] > 30, "the middle of the disk is opaque and lit");
+    }
+
+    #[test]
+    fn find_opens_the_map_on_a_feature_and_the_moon_on_a_date() {
+        let mut st = State::default();
+        assert!(seek(&mut st, "Apollo 11", 160, 45).is_none());
+        assert!(st.screen == Screen::Map && features()[st.hit.unwrap()].name == "Apollo 11");
+        assert!(crust::strip_ansi(&map_footer(&st)).contains("landing site   0.7°N"));
+        let mut st = State::default();
+        assert!(seek(&mut st, "2026-12-25", 160, 45).is_none());
+        assert!(st.screen == Screen::Moon);
+        assert_eq!(st.offset, days_from_civil(2026, 12, 25) - now_local().0);
+        assert!(seek(&mut st, "no such place", 160, 45).is_some());
+        assert_eq!(parse_date("2026-02-30"), None);
+        assert_eq!(parse_date("2026"), None);
+        assert_eq!(parse_date("1970-01-02"), Some(1));
     }
 
     #[test]
